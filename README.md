@@ -7,6 +7,14 @@ publish a verified training release for ADA. The v0.4 release contains typed
 Parquet documents and packed token blocks, a pinned byte-level BPE tokenizer,
 a dataset card and content-free rejection and revocation evidence.
 
+## Build an ADA-only pilot pair
+
+The [v0.5 pilot builder](docs/ADA_PILOT.md) creates natural and capped
+training releases from one approved internal recipe. It verifies shared
+held-out splits and projects which English, Tamil and Hindi targets reach
+ADA's loss function at the requested batch size and step count. The guide
+includes a synthetic CPU example and the research plan.
+
 ## Build and verify a training release
 
 ```sh
