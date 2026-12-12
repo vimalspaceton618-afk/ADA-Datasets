@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -10,11 +9,8 @@ import subprocess
 import sys
 
 from ada_datasets.core import file_digest
-from ada_datasets.release import verify_release
-from ada_datasets.training import TrainingRelease, is_sha256
-
-
-ARMS = ("control", "treatment")
+from ada_datasets.pilot import ARMS, plan_experiment
+from ada_datasets.training import is_sha256
 
 
 def _json(path: Path) -> dict:
@@ -32,79 +28,6 @@ def _write_json(path: Path, result: dict) -> None:
         json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
         stream.write("\n")
     staged.replace(path)
-
-
-def _split_digests(manifest: dict, split: str, kind: str) -> list[str]:
-    return [manifest["artifacts"][path] for path in manifest["splits"][split][kind]]
-
-
-def _train_mixture_recipe(manifest: dict) -> dict:
-    return {key: value for key, value in manifest["recipe"].items() if key != "token_budgets"}
-
-
-def _matching_targets(releases, batch_size: int, steps: int) -> int:
-    quota = batch_size * releases[0].sequence_length
-    for release in releases:
-        cursor = release.cursor("train")
-        for _ in range(steps):
-            try:
-                rows, cursor = release.next_batch("train", cursor, batch_size, repeat=True)
-            except StopIteration as exc:
-                raise ValueError("each ablation arm must have training blocks") from exc
-            quota = min(quota, sum(sum(row["loss_mask"]) for row in rows))
-    return quota
-
-
-def plan_experiment(
-    paths: dict[str, Path],
-    pins: dict[str, str],
-    status: Path,
-    *,
-    steps: int,
-    batch_size: int,
-    seed: int,
-    device: str,
-    model_profile: str,
-) -> dict:
-    """Verify both arms and compute an identical active-target quota per step."""
-    if (steps < 1 or batch_size < 1 or set(paths) != set(ARMS) or set(pins) != set(ARMS) or
-            not all(is_sha256(pin) for pin in pins.values()) or pins["control"] == pins["treatment"]):
-        raise ValueError("provide two distinct pinned releases and a positive training budget")
-    with ExitStack() as stack:
-        releases = []
-        for arm in ARMS:
-            release = stack.enter_context(TrainingRelease(paths[arm], pins[arm], status_path=status))
-            verify_release(paths[arm], pins[arm])
-            releases.append(release)
-        control, treatment = releases
-        left, right = control.manifest, treatment.manifest
-        if (control.tokenizer_sha256 != treatment.tokenizer_sha256 or
-                control.sequence_length != treatment.sequence_length or
-                left["effective_denylist_sha256"] != right["effective_denylist_sha256"] or
-                _train_mixture_recipe(left) != _train_mixture_recipe(right)):
-            raise ValueError("release recipes must match apart from train token budgets")
-        if _split_digests(left, "train", "blocks") == _split_digests(right, "train", "blocks"):
-            raise ValueError("the ablation arms contain identical training blocks")
-        for split in ("validation", "test"):
-            if (not left["splits"][split]["block_count"] or
-                    any(_split_digests(left, split, kind) != _split_digests(right, split, kind)
-                        for kind in ("documents", "blocks"))):
-                raise ValueError(f"both arms require the same non-empty ordered {split} artifacts")
-        quota = _matching_targets(releases, batch_size, steps)
-        return {
-            "schema_version": 1,
-            "release_manifest_sha256": dict(pins),
-            "tokenizer_sha256": control.tokenizer_sha256,
-            "sequence_length": control.sequence_length,
-            "batch_size": batch_size,
-            "steps": steps,
-            "seed": seed,
-            "device": device,
-            "model_profile": model_profile,
-            "targets_per_step": quota,
-            "training_active_targets_per_arm": quota * steps,
-            "test_active_targets_per_arm": left["splits"]["test"]["active_targets"],
-        }
 
 
 def _valid_loss(value: object) -> bool:
