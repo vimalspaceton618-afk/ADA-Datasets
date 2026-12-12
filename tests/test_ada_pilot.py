@@ -81,3 +81,21 @@ class PilotTests(unittest.TestCase):
                 self.assertEqual(cap - used, report["unused_caps"][lang])
             with self.assertRaises(FileExistsError):
                 build_pair(recipe, out, status, steps=1, batch_size=1)
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow") and importlib.util.find_spec("tokenizers"),
+                         "optional release dependencies are required")
+    def test_pilot_fixture_covers_all_languages_and_repeats(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            recipe = make_fixture(root / "fixture", pilot=True)
+            status = root / "status.json"
+            initialize_registry(status)
+            report = build_pair(recipe, root / "pair", status, steps=64, batch_size=2,
+                                device="cpu", model_profile="smoke")
+            self.assertTrue(report["coverage_complete"], report)
+            plan = report["plan"]
+            for exposure in plan["projected_exposure"].values():
+                self.assertGreater(exposure["repeated_blocks"], 0)
+                self.assertEqual(set(exposure["scheduled_targets"]), {"en", "ta", "hi"})
+                self.assertEqual(sum(exposure["scheduled_targets"].values()),
+                                 plan["training_active_targets_per_arm"])
