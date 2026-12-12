@@ -119,7 +119,22 @@ def _family_for(split: str, language: str) -> str:
     raise RuntimeError(f"no synthetic family found for {split}")
 
 
-def make_fixture(output: Path, *, sequence_length: int = 32) -> Path:
+PILOT_TRAIN = {
+    "en": (
+        "The class placed a small rain gauge near the garden fence. Each morning a different "
+        "pupil measured the water, emptied the cylinder and drew a blue bar on the chart. "
+        "After six weeks the gardeners compared the record with the days they watered the beds."
+    ),
+    "ta": (
+        "ஆற்றின் கரையில் நின்ற மாணவர்கள் நீரின் வேகத்தை அறிய ஒரு சிறிய இலையை மிதக்க விட்டனர்."
+    ),
+    "hi": (
+        "सुबह बगीचे में माली ने मिट्टी की नमी देखी और केवल सूखे पौधों को पानी दिया।"
+    ),
+}
+
+
+def make_fixture(output: Path, *, sequence_length: int = 32, pilot: bool = False) -> Path:
     """Write pinned policy, two input shards, and a training-only BPE tokenizer."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
@@ -137,6 +152,13 @@ def make_fixture(output: Path, *, sequence_length: int = 32) -> Path:
                 train_texts.append(text)
                 if language == "en":
                     english_train = row
+    if pilot:
+        # Shorter alternatives let the whole-document caps retain all three languages.
+        for language, text in PILOT_TRAIN.items():
+            row = _candidate(f"{language}-pilot", text, language,
+                             family_id=_family_for("train", language))
+            docs[0].append(_line(row))
+            train_texts.append(text)
     assert english_train is not None
     docs[1].append(
         _line(
@@ -269,8 +291,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--sequence-length", default=32, type=int)
+    parser.add_argument("--pilot", action="store_true", help="add training documents for paired releases")
     args = parser.parse_args()
-    make_fixture(args.output_dir, sequence_length=args.sequence_length)
+    make_fixture(args.output_dir, sequence_length=args.sequence_length, pilot=args.pilot)
     return 0
 
 
