@@ -2,6 +2,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -87,11 +89,20 @@ class PilotTests(unittest.TestCase):
     def test_pilot_fixture_covers_all_languages_and_repeats(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            recipe = make_fixture(root / "fixture", pilot=True)
+            fixture = root / "fixture"
             status = root / "status.json"
-            initialize_registry(status)
-            report = build_pair(recipe, root / "pair", status, steps=64, batch_size=2,
-                                device="cpu", model_profile="smoke")
+            script = Path(__file__).resolve().parents[1] / "examples" / "make_release_fixture.py"
+            subprocess.run([sys.executable, str(script), "--pilot", "--output-dir", str(fixture)],
+                           check=True)
+            subprocess.run(["ada-curate", "governance", "--status", str(status), "init"], check=True)
+            run = subprocess.run([
+                sys.executable, "-m", "ada_datasets.pilot",
+                "--recipe", str(fixture / "recipe.json"), "--status-registry", str(status),
+                "--output-dir", str(root / "pair"), "--steps", "64", "--batch-size", "2",
+                "--device", "cpu", "--model-profile", "smoke",
+            ], check=True, stdout=subprocess.PIPE, text=True)
+            report = json.loads(run.stdout)
+            self.assertEqual(json.loads((root / "pair" / "pair.json").read_text()), report)
             self.assertTrue(report["coverage_complete"], report)
             plan = report["plan"]
             for exposure in plan["projected_exposure"].values():
