@@ -1,11 +1,11 @@
 # ADA-Datasets
 
-**ADA Curator v0.4 — the ARcHi provenance-first training data workbench.**
+**ADA Curator v0.6, the ARcHi provenance-first training data workbench**
 
 Curate approved English, Tamil and Hindi JSONL on private Linux workers and
-publish a verified training release for ADA. The v0.4 release contains typed
+publish a verified training release for ADA. Each release contains typed
 Parquet documents and packed token blocks, a pinned byte-level BPE tokenizer,
-a dataset card and content-free rejection and revocation evidence.
+a dataset card and content-free decision evidence.
 
 ## Build an ADA-only pilot pair
 
@@ -31,8 +31,19 @@ The fixture is synthetic and exercises all three splits. Pass the release's
 manifest SHA-256 and the private status registry to the ADA trainer. To use
 remote workers, initialize the job with `release --prepare-only`, run one
 `worker` task per input shard, and finalize with `release --workers 0`.
-Repeat with the same work directory to resume from verified task receipts.
-The shared filesystem must support Linux file locks and atomic publication.
+Repeat the release command with the same recipe and work directory to reuse
+verified worker receipts and the private corpus index checkpoint. The index
+preserves deduplication and split assignment, so interrupted packing can
+restart from that point. The shared filesystem must support Linux file locks
+and atomic publication.
+
+For new releases, `verify` checks that every input line position appears once
+across accepted Parquet documents, `audit.jsonl`, and `budget-audit.jsonl`.
+Run `ada-curate verify --output .runs/release --recipe .runs/fixture/recipe.json`
+to compare the recorded decisions to the original input bytes. Earlier v0.4
+releases retain their original verification rules. Start a new work directory
+when upgrading an unfinished build to v0.6.
+
 See the [private worker runbook](docs/RELEASE_OPERATIONS.md) for source
 approval, worker recovery, trainer handoff and revocation.
 Use [notebook_testing_arena](notebooks/notebook_v0.4.ipynb) to run the fixture
@@ -152,6 +163,10 @@ v0.3: sharded/distributed dedup, multilingual/multimodal curation,
 model-based quality filters and deterministic resume.
 v0.4: resumable curation, native ADA training releases and a controlled pilot
 recipe. Real-data evaluations and hardware-scale measurements remain open.
+
+The v0.5 pilot workflow added paired ADA releases and training token exposure
+forecasts. v0.6 adds coordinator recovery from a completed corpus index and
+byte-exact input verification.
 
 ## Intellectual property
 
