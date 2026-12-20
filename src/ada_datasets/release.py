@@ -274,12 +274,8 @@ def run_worker(work_dir: Path, task_id: int) -> dict:
         return result
 
 
-def _verify_content_free(directory: Path, manifest: dict) -> None:
+def _legacy_rejections(directory: Path, input_counts: list[int]) -> Counter:
     keys = {"input_index", "line", "input_line_sha256", "source_id", "decision", "reason"}
-    input_counts = manifest["input_line_counts"]
-    if (not isinstance(input_counts, list) or len(input_counts) != len(manifest["recipe"]["inputs"])
-            or any(type(count) is not int or count < 0 for count in input_counts)):
-        raise ValueError("invalid input line counts")
     reasons = Counter()
     for row in _read_rows(directory / "audit.jsonl"):
         if (not isinstance(row, dict) or set(row) != keys or row["decision"] != "rejected"
@@ -292,6 +288,16 @@ def _verify_content_free(directory: Path, manifest: dict) -> None:
                 or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", row["reason"])):
             raise ValueError("audit contains an invalid or unsafe record")
         reasons[row["reason"]] += 1
+    return reasons
+
+
+def _verify_content_free(directory: Path, manifest: dict, reasons: dict | None) -> None:
+    input_counts = manifest["input_line_counts"]
+    if (not isinstance(input_counts, list) or len(input_counts) != len(manifest["recipe"]["inputs"])
+            or any(type(count) is not int or count < 0 for count in input_counts)):
+        raise ValueError("invalid input line counts")
+    if reasons is None:
+        reasons = _legacy_rejections(directory, input_counts)
     for row in _read_rows(directory / "aliases.jsonl"):
         if not isinstance(row, dict) or set(row) != {"doc_id_sha256", "sha256"} or not all(
                 _sha(value) for value in row.values()):
@@ -377,8 +383,8 @@ def verify_release(directory: Path, expected_manifest_sha256: str | None = None,
                 or not isinstance(impact["document_sha256"], list)
                 or not all(_sha(value) for value in impact["document_sha256"])):
             raise ValueError("invalid revocation artifact impact")
-    _verify_content_free(directory, manifest)
-    verify_pack(directory, manifest, input_paths=input_paths)
+    reasons = verify_pack(directory, manifest, input_paths=input_paths)
+    _verify_content_free(directory, manifest, reasons)
     if file_digest(path) != checksum:
         raise ValueError("release manifest changed during verification")
     result = {"valid": True, "docs": manifest["totals"]["accepted"], "manifest_sha256": checksum,
