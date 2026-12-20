@@ -19,7 +19,7 @@ import tempfile
 from . import __version__
 from .core import CurationConfig, digest, file_digest, write_jsonl
 from .lineage import read_tombstones
-from .release_dedup import CorpusIndex
+
 
 
 FORMAT = "ada-training-release"
@@ -227,15 +227,16 @@ def _task_path(work_dir: Path, task_id: int) -> Path:
     return work_dir / f"task-{task_id:07d}"
 
 
-def _receipt(task_dir: Path, state: dict, task_id: int) -> dict:
-    result = _read(task_dir / "receipt.json")
+def _receipt(task_dir: Path, state: dict, task_id: int) -> tuple[dict, str]:
+    raw = (task_dir / "receipt.json").read_bytes()
+    result = _object(raw)
     artifacts = result.get("artifacts")
     if (result.get("run_key") != state["run_key"] or result.get("task_id") != task_id
             or not isinstance(artifacts, dict) or set(artifacts) != set(TASK_ARTIFACTS)
             or any(not _sha(checksum) or file_digest(task_dir / name) != checksum
                    for name, checksum in artifacts.items())):
         raise ValueError(f"task {task_id} has a corrupt receipt")
-    return result
+    return result, digest(raw)
 
 
 def run_worker(work_dir: Path, task_id: int) -> dict:
@@ -251,7 +252,7 @@ def run_worker(work_dir: Path, task_id: int) -> dict:
     destination = _task_path(work_dir, task_id)
     with _lock(work_dir / f"task-{task_id:07d}.lock"):
         if destination.exists():
-            return _receipt(destination, state, task_id)
+            return _receipt(destination, state, task_id)[0]
         input_pin = recipe["inputs"][task_id]
         pins = {key: recipe[key] for key in AUXILIARY_PINS if recipe.get(key) and key != "denylist"}
         if state["effective_denylist"]:
@@ -310,7 +311,8 @@ def _verify_content_free(directory: Path, manifest: dict) -> None:
         raise ValueError("release totals do not reconcile with its artifacts")
 
 
-def verify_release(directory: Path, expected_manifest_sha256: str | None = None) -> dict:
+def verify_release(directory: Path, expected_manifest_sha256: str | None = None, *,
+                   recipe_path: Path | None = None) -> dict:
     from .release_pack import verify_pack
 
     path = directory / "manifest.json"
@@ -330,6 +332,24 @@ def verify_release(directory: Path, expected_manifest_sha256: str | None = None)
         raise ValueError("invalid release lineage")
     artifacts = manifest["artifacts"]
     base = {"audit.jsonl", "aliases.jsonl", "tombstone-scope.json", "DATASET_CARD.md"}
+    if not isinstance(artifacts, dict):
+        raise ValueError("invalid release artifacts")
+    exact = "input_decision_coverage" in manifest
+    if exact:
+        marker = manifest["input_decision_coverage"]
+        if type(marker) is not int or marker != 1:
+            raise ValueError("unsupported input decision coverage version")
+        base.add("budget-audit.jsonl")
+    elif manifest.get("curator_version") != "0.4.0" or "budget-audit.jsonl" in artifacts:
+        raise ValueError("missing input decision coverage declaration")
+    input_paths = None
+    if recipe_path is not None:
+        if not exact:
+            raise ValueError("source replay requires input decision coverage")
+        recipe = load_recipe(recipe_path)
+        if _public_recipe(recipe) != manifest["recipe"]:
+            raise ValueError("source replay recipe differs from the release recipe")
+        input_paths = [Path(pin["path"]) for pin in recipe["inputs"]]
     if lineage["parent_manifest_sha256"] is not None:
         base.add("revocation-impact.json")
     if not isinstance(artifacts, dict) or not base <= artifacts.keys():
@@ -358,11 +378,14 @@ def verify_release(directory: Path, expected_manifest_sha256: str | None = None)
                 or not all(_sha(value) for value in impact["document_sha256"])):
             raise ValueError("invalid revocation artifact impact")
     _verify_content_free(directory, manifest)
-    verify_pack(directory, manifest)
+    verify_pack(directory, manifest, input_paths=input_paths)
     if file_digest(path) != checksum:
         raise ValueError("release manifest changed during verification")
-    return {"valid": True, "docs": manifest["totals"]["accepted"], "manifest_sha256": checksum,
+    result = {"valid": True, "docs": manifest["totals"]["accepted"], "manifest_sha256": checksum,
             "curator_version": manifest["curator_version"]}
+    if input_paths is not None:
+        result["verified_input_lines"] = sum(manifest["input_line_counts"])
+    return result
 
 
 def _card(stage: Path, manifest: dict) -> None:
@@ -386,21 +409,25 @@ def _assemble(work: Path, stage: Path, state: dict, impact: dict | None) -> dict
 
     recipe = state["recipe"]
     inputs = recipe["inputs"]
-    receipts = [_receipt(_task_path(work, i), state, i) for i in range(len(inputs))]
+    from .release_checkpoint import corpus_checkpoint
+
     directories = [_task_path(work, i) for i in range(len(inputs))]
+    receipts = [_receipt(directory, state, i) for i, directory in enumerate(directories)]
+    input_counts = [receipt["stats"]["lines"] for receipt, _ in receipts]
     tokenizer_path = _check_pin(recipe["tokenizer"], "tokenizer")
-    input_counts = [result["stats"]["lines"] for result in receipts]
-    with tempfile.TemporaryDirectory(prefix=".merge-", dir=work) as scratch:
-        with CorpusIndex(Path(scratch) / "merge.sqlite", CurationConfig(**recipe["curation"])) as index:
-            index.ingest(directories, [pin["sha256"] for pin in inputs])
-            index.assign()
-            with (stage / "audit.jsonl").open("w", encoding="utf-8") as audit:
-                index.write_audit(audit, directories, stage / "aliases.jsonl")
+    with corpus_checkpoint(
+        work, run_key=state["run_key"], receipt_sha256=[checksum for _, checksum in receipts],
+        task_directories=directories, input_hashes=[pin["sha256"] for pin in inputs],
+        config=CurationConfig(**recipe["curation"]),
+    ) as checkpoint:
+        with (stage / "audit.jsonl").open("w", encoding="utf-8") as audit:
+            checkpoint.index.write_audit(audit, directories, stage / "aliases.jsonl")
+        with (stage / "budget-audit.jsonl").open("w", encoding="utf-8") as exclusions:
             pack = pack_release(
-                stage, {split: index.rows(split) for split in SPLITS},
+                stage, {split: checkpoint.index.rows(split) for split in SPLITS},
                 tokenizer_path=tokenizer_path, tokenizer_sha256=recipe["tokenizer"]["sha256"],
                 sequence_length=recipe["sequence_length"], shard_rows=recipe["shard_rows"],
-                token_budgets=recipe["token_budgets"],
+                token_budgets=recipe["token_budgets"], budget_audit=exclusions,
             )
     (stage / "tombstone-scope.json").write_bytes(_json(_tombstone_scope(state["effective_denylist"])))
     reasons = Counter(row["reason"] for row in _read_rows(stage / "audit.jsonl"))
@@ -413,20 +440,22 @@ def _assemble(work: Path, stage: Path, state: dict, impact: dict | None) -> dict
     manifest = {
         **pack, "schema_version": 2, "format": FORMAT, "curator_version": __version__,
         "run_key": state["run_key"], "recipe": stable, "totals": totals,
-        "input_line_counts": input_counts,
+        "input_line_counts": input_counts, "input_decision_coverage": 1,
         "effective_denylist_sha256": (state["effective_denylist"]["sha256"]
                                       if state["effective_denylist"] else None),
         "lineage": {"parent_manifest_sha256": state["parent_manifest_sha256"]},
     }
     _card(stage, manifest)
-    for name in ("audit.jsonl", "aliases.jsonl", "tombstone-scope.json", "DATASET_CARD.md"):
+    for name in ("budget-audit.jsonl", "audit.jsonl", "aliases.jsonl", "tombstone-scope.json", "DATASET_CARD.md"):
         manifest["artifacts"][name] = file_digest(stage / name)
     if impact is not None:
         impact_file = stage / "revocation-impact.json"
         impact_file.write_bytes(_json(impact))
         manifest["artifacts"][impact_file.name] = file_digest(impact_file)
     (stage / "manifest.json").write_bytes(_json(manifest))
-    return verify_release(stage)
+    result = verify_release(stage)
+    result["corpus_checkpoint"] = "reused" if checkpoint.reused else "built"
+    return result
 
 
 def run_release(recipe_path: Path, work_dir: Path, output: Path, *, workers: int = 1,
@@ -449,6 +478,7 @@ def run_release(recipe_path: Path, work_dir: Path, output: Path, *, workers: int
             return {"prepared": True, "tasks": len(task_ids), "run_key": state["run_key"]}
         if output.exists():
             result = verify_release(output)
+            result["corpus_checkpoint"] = "skipped"
             if _read(output / "manifest.json")["run_key"] != state["run_key"]:
                 raise FileExistsError("output already contains a different release")
         else:

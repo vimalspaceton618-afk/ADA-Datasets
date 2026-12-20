@@ -29,7 +29,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .language import script_consistent
 from .lid import accepted_prediction
 
-VERSION = "0.4.0"
+VERSION = "0.6.0"
 WORDS = re.compile(r"\w+", re.UNICODE)
 EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?!\w)")
 PHONE = re.compile(r"(?<!\d)(?:\+?\d[\s().-]?){10,15}(?!\d)")
