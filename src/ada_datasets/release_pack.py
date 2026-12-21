@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from hashlib import sha256
 from itertools import chain, zip_longest
 import json
@@ -9,9 +10,10 @@ import math
 from pathlib import Path
 import sqlite3
 import tempfile
-from typing import Iterable
+from typing import TextIO
 
 from .core import file_digest, fingerprint
+from .release_coverage import COVERAGE_FIELD, DecisionCoverage, write_budget_exclusion
 from .training import (
     SPECIAL_TOKENS, SPLITS, block_schema, checked_file, checked_parquet,
     document_schema, is_sha256, parquet_modules, validate_block, validate_pack_contract,
@@ -172,7 +174,8 @@ def _count(strata: dict, row: dict, active_targets: int, sequence_length: int) -
         counts["long_documents"] += active_targets > sequence_length
 
 
-def _documents_for_packing(rows, split, tokenizer, special, budget_report, counts, strata, writer, width):
+def _documents_for_packing(rows, split, tokenizer, special, budget_report, counts, strata, writer, width,
+                           budget_audit):
     for row in rows:
         row = _document(row, split)
         ids = _encode(tokenizer, row["text"], special)
@@ -183,6 +186,8 @@ def _documents_for_packing(rows, split, tokenizer, special, budget_report, count
         blocked = [budget for budget in budgets if targets > budget["remaining"]]
         if blocked:
             counts["budget_excluded_documents"] += 1
+            if budget_audit is not None:
+                write_budget_exclusion(budget_audit, row)
             for budget in blocked:
                 budget["excluded_documents"] += 1
             continue
@@ -203,6 +208,7 @@ def pack_release(
     sequence_length: int,
     shard_rows: int,
     token_budgets: dict[str, int],
+    budget_audit: TextIO | None = None,
 ) -> dict:
     """Write a private release stage and return metadata for its manifest."""
     if (set(rows_by_split) != set(SPLITS) or type(sequence_length) is not int or sequence_length < 2 or
@@ -230,7 +236,7 @@ def pack_release(
         with (_Shards(stage, "documents", split, document_schema(arrow), shard_rows) as documents,
               _Shards(stage, "blocks", split, block_schema(arrow, sequence_length), shard_rows) as blocks):
             stream = _documents_for_packing(rows_by_split[split], split, tokenizer, special,
-                                            budgets, counts, strata, documents, sequence_length)
+                                            budgets, counts, strata, documents, sequence_length, budget_audit)
             for block in _blocks(stream, sequence_length, special):
                 validate_block(block, sequence_length, special, vocab_size)
                 blocks.append(block)
@@ -259,9 +265,11 @@ def _parquet_rows(directory: Path, manifest: dict, paths: list[str], schema):
                 yield from batch.to_pylist()
 
 
-def _verify_documents(rows, split, db, tokenizer, special, count, strata, width):
+def _verify_documents(rows, split, db, tokenizer, special, count, strata, width, coverage):
     for row in rows:
         _validate_document(row, split)
+        if coverage is not None:
+            coverage.accept(row)
         try:
             db.execute("INSERT INTO docs VALUES (?, ?)", (row["id"], row["sha256"]))
         except sqlite3.IntegrityError as exc:
@@ -281,10 +289,14 @@ def _verify_documents(rows, split, db, tokenizer, special, count, strata, width)
         yield row["id"], ids
 
 
-def verify_pack(directory: Path, manifest: dict) -> None:
+def verify_pack(directory: Path, manifest: dict, *,
+                input_paths: Sequence[Path] | None = None) -> dict[str, int] | None:
     """Verify the tokenizer, shards, split isolation, packing and aggregate stats."""
     directory = Path(directory)
     validate_pack_contract(manifest)
+    check_coverage = COVERAGE_FIELD in manifest
+    if input_paths is not None and not check_coverage:
+        raise ValueError("raw input replay requires a release with input decision coverage")
     tokenizer_meta = manifest["tokenizer"]
     with checked_file(directory, tokenizer_meta["path"], tokenizer_meta["sha256"]) as stream:
         tokenizer, special, vocab_size, _ = _load_tokenizer(stream.read())
@@ -293,6 +305,7 @@ def verify_pack(directory: Path, manifest: dict) -> None:
     width = manifest["sequence_length"]
     arrow, _ = parquet_modules()
     actual_strata = {}
+    rejection_reasons = None
     with tempfile.TemporaryDirectory(prefix="ada-verify-pack-") as temp:
         db = sqlite3.connect(Path(temp) / "index.sqlite")
         try:
@@ -300,12 +313,14 @@ def verify_pack(directory: Path, manifest: dict) -> None:
                 CREATE TABLE docs(id TEXT PRIMARY KEY, sha TEXT UNIQUE NOT NULL);
                 CREATE TABLE groups(kind TEXT, key TEXT, split TEXT, PRIMARY KEY(kind,key));
             """)
+            coverage = DecisionCoverage(db, directory, manifest) if check_coverage else None
             for split in SPLITS:
                 metadata = manifest["splits"][split]
                 count, strata = Counter(), _strata()
                 documents = _parquet_rows(directory, manifest, metadata["documents"], document_schema(arrow))
                 actual = _parquet_rows(directory, manifest, metadata["blocks"], block_schema(arrow, width))
-                doc_stream = _verify_documents(documents, split, db, tokenizer, special, count, strata, width)
+                doc_stream = _verify_documents(documents, split, db, tokenizer, special, count, strata, width,
+                                               coverage)
                 expected = _blocks(doc_stream, width, special)
                 try:
                     for seen, rebuilt in zip_longest(actual, expected):
@@ -322,9 +337,12 @@ def verify_pack(directory: Path, manifest: dict) -> None:
                         count["active_targets"] != metadata["active_targets"]):
                     raise ValueError("split count differs from release manifest")
                 actual_strata[split] = strata
+            if coverage is not None:
+                rejection_reasons = coverage.verify(input_paths)
         finally:
             db.close()
     composition = manifest.get("composition")
     if (not isinstance(composition, dict) or composition.get("splits") != actual_strata or
             composition.get("long_document_threshold_targets") != width):
         raise ValueError("dataset composition differs from release documents")
+    return rejection_reasons

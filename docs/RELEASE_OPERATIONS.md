@@ -1,6 +1,6 @@
 # Operate an ADA training release
 
-ADA Curator v0.4 publishes immutable document and token shards on private Linux storage. The coordinator and workers need the same ADA Curator version, Parquet and tokenizer dependency versions, and absolute paths for the recipe and its assets. Use a volume that supports advisory `flock`, atomic directory rename without replacement, and fsync. Verify these properties across hosts before placing a real corpus on the volume. Give curation workers access to raw intake and work files. Give the trainer read access to the curated release and permission to record checkpoints in the governance registry.
+ADA Curator publishes immutable document and token shards on private Linux storage. Use the same Python, ADA Curator, and dependency versions on the coordinator and workers. Mount the recipe and its assets at the same absolute paths on each host. Use a volume that supports advisory `flock`, atomic directory rename without replacement, and fsync. Verify these properties across hosts before placing a real corpus on the volume. Give curation workers access to raw intake and work files. Give the trainer read access to the curated release and permission to record checkpoints in the governance registry.
 
 ## Build and verify the fixture
 
@@ -36,9 +36,34 @@ python scripts/ada_pretrain_fineweb_edu.py --device cpu --model-profile smoke \
 2. Run `ada-curate release --recipe RECIPE --work-dir WORK --output RELEASE --prepare-only` on the coordinator. Use the reported task count to dispatch `ada-curate worker --work-dir WORK --task-id N` for each zero-based task ID on the shared volume.
 3. Run the same `release` command with `--workers 0 --status STATUS` in place of `--prepare-only` when all tasks finish. Workers verify input pins. The coordinator verifies task receipts and final artifact hashes before publication, and registers the published manifest with the initialized status registry.
 
-Monitor worker exit status and receipt completion, input and output bytes, elapsed time, free bytes and inodes on both the work and release volumes, and coordinator memory. Worker processing is distributed by input file. The coordinator performs corpus-wide deduplication and packing, so size its disk and time separately. Keep task outputs, scratch space, source policy, hashes, and model evidence private.
+Monitor worker exit status and receipt completion, input and output bytes, elapsed time, free bytes and inodes on both the work and release volumes, and coordinator memory. Worker processing is distributed by input file. The coordinator performs corpus-wide deduplication and packing, so size its disk and time separately. Allow space for the retained worker outputs, the coordinator's SQLite build and checkpoint, and temporary packing output. Keep work directories, source policy, hashes, and model evidence private. Worker files hold candidate text. The checkpoint stores metadata, fingerprints, and offsets into those files.
 
-Retry an interrupted worker with its original task ID and retry the coordinator with its original work directory and recipe. A valid completed task can be reused. If its receipts or payloads fail verification, retain the evidence securely and restart with a fresh work directory. A changed input or recipe requires a new work directory. For a failed cross-shard candidate limit, review corpus skew and duplicated boilerplate across the full input before building a new recipe. A failed join across shards cannot establish split isolation.
+## Retry an interrupted build
+
+Retry an interrupted worker with its original task ID. Repeat the coordinator's `ada-curate release` command with the original recipe, work directory and destination. Reuse the original `--status` and `--parent` values if supplied. Use `--workers 0` if all intake tasks have already completed. The coordinator verifies their receipts and payloads before opening its checkpoint.
+
+After corpus-wide deduplication and split assignment finish, the coordinator saves `index.sqlite` and `receipt.json` under `WORK/corpus-checkpoints/v1-<sha256>/`. The receipt binds the completed index to the run and the ordered worker receipts. The coordinator opens a verified checkpoint read-only on retry. It rebuilds an incomplete or invalid index from verified worker outputs and can replace a damaged checkpoint. Preserve private evidence before retrying if you are investigating an incident. An interruption during packing restarts packing from the beginning. If publication already completed, retry verifies the existing release and reconciles registry registration when requested.
+
+The `release` response reports `corpus_checkpoint` as `built` when creating the index, `reused` when opening it, or `skipped` when verifying an existing published release. Use a fresh work directory if worker receipts or payloads fail verification, the input or recipe changes, or the work directory was created by an earlier Curator version. If the coordinator reaches a cross-shard candidate limit, review corpus skew and duplicated boilerplate before building a new recipe.
+
+With the release extra installed, run `python -m unittest discover -s tests -p test_release_checkpoint.py -v` to exercise these recovery cases on synthetic data.
+
+## Verify input decisions
+
+New schema v2 manifests set `input_decision_coverage` to `1`. Verification reconciles the pinned input shards and their line counts with three outcomes.
+
+- An accepted Parquet document records the input shard digest, one-based line number, and SHA-256 of the original line bytes.
+- A rejected line appears in `audit.jsonl` with its shard ordinal, line number, line hash, and decision reason.
+- A document excluded by the training token budget appears in `budget-audit.jsonl` with the same input position and line hash fields.
+
+Artifact-only verification checks for missing, duplicate, and out-of-range positions across all three outcomes. To check the original intake, supply the private recipe and retain access to its input shards. The verifier streams each shard, validates the shard and per-line SHA-256 digests, and reports `verified_input_lines`. Line hashes include original line endings, including CRLF where present. Review the source policy and model evaluation evidence when assessing the decisions themselves.
+
+```sh
+ada-curate verify --output "$pilot_root/release" \
+  --recipe "$pilot_root/input/recipe.json" --expected-manifest-sha256 "$release_sha"
+```
+
+For operational verification, use the manifest digest recorded during handoff. The manifest includes counts for all three outcomes. The verifier indexes document identities and line decisions in temporary SQLite storage. Use private temporary storage with enough disk space and protect shard and line hashes as intake evidence. Earlier v0.4 schema v2 releases continue to verify in artifact-only mode using their original rules.
 
 ## Quarantine and replace a release
 
