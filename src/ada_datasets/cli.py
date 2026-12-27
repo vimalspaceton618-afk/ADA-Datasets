@@ -11,7 +11,8 @@ from .core import CurationConfig, curate_dataset, file_digest
 
 
 def validate_output(directory: Path, expected_manifest_sha256: str | None = None, *,
-                    recipe_path: Path | None = None) -> dict:
+                    recipe_path: Path | None = None,
+                    require_evaluation_splits: bool = False) -> dict:
     manifest_file = directory / "manifest.json"
     if manifest_file.is_symlink() or not manifest_file.is_file():
         raise ValueError("missing regular manifest")
@@ -22,7 +23,10 @@ def validate_output(directory: Path, expected_manifest_sha256: str | None = None
     manifest = json.loads(raw)
     if manifest.get("schema_version") == 2:
         from .release import verify_release
-        return verify_release(directory, manifest_sha256, recipe_path=recipe_path)
+        return verify_release(directory, manifest_sha256, recipe_path=recipe_path,
+                              require_evaluation_splits=require_evaluation_splits)
+    if require_evaluation_splits:
+        raise ValueError("evaluation readiness requires a packed release")
     if recipe_path is not None:
         raise ValueError("source replay requires input decision coverage")
     if manifest.get("schema_version") != 1:
@@ -164,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--output", type=Path, required=True)
     verify.add_argument("--expected-manifest-sha256")
     verify.add_argument("--recipe", type=Path, help="verify decisions against the pinned raw input files")
+    verify.add_argument("--require-evaluation-splits", action="store_true",
+                        help="require documents and active targets in train, validation, and test")
 
     release = sub.add_parser("release", help="publish or resume a verified ADA training release")
     release.add_argument("--recipe", type=Path, required=True)
@@ -203,7 +209,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "verify":
-            result = validate_output(args.output, args.expected_manifest_sha256, recipe_path=args.recipe)
+            result = validate_output(args.output, args.expected_manifest_sha256,
+                                     recipe_path=args.recipe,
+                                     require_evaluation_splits=args.require_evaluation_splits)
         elif args.command == "release":
             from .release import run_release
             result = run_release(args.recipe, args.work_dir, args.output,
