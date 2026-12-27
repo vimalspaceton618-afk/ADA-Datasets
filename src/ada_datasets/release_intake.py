@@ -21,6 +21,7 @@ from .core import (
 )
 from .language import script_consistent
 from .lid import FastTextLID176, accepted_prediction
+from .release_quality import MULTILINGUAL_HEURISTIC_V1, repetition_reason
 
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -404,6 +405,10 @@ def prepare_inputs(
                         reason = accepted_prediction(
                             language_model.predict(text), declared, config.lid_min_confidence
                         )
+                        if reason:
+                            raise _Reject(reason)
+                    if recipe.get("quality_profile") == MULTILINGUAL_HEURISTIC_V1:
+                        reason = repetition_reason(words)
                         if reason:
                             raise _Reject(reason)
                     score, features = score_text(text)
