@@ -78,3 +78,27 @@ On receipt of a valid withdrawal, store the protected request and identify every
 Add the withdrawal to the cumulative denylist and pin the new file in a successor recipe. Run `ada-curate release --recipe SUCCESSOR_RECIPE --work-dir SUCCESSOR_WORK --output SUCCESSOR --parent RELEASE --status STATUS`. The coordinator validates the parent, expands exact document aliases, and publishes a newly verified replacement. Use its `revocation-impact.json` to locate affected parent document and token shards. Hand off the replacement manifest digest for new training.
 
 After a responsible operator verifies removal or records approved retention restrictions for an affected copy, preserve the evidence privately. For completed deletion, record the receipt with `ada-curate governance --status STATUS receipt --artifact-kind copy --artifact-sha256 COPY --receipt-sha256 RECEIPT`. Use the corresponding `release` or `checkpoint` kind for primary artifacts. `governance verify` reports pending deletions. Review checkpoint disposal with the model owner because physical deletion and model unlearning are distinct operations.
+
+## Opt-in repetition and evaluation gates
+
+Set the recipe's top-level `"quality_profile": "multilingual-heuristic-v1"`
+to reject extreme repeated words or repeated four-word phrases before the
+quality score is applied. It uses the existing normalized Unicode word
+stream for English, Tamil, and Hindi and does not apply to documents under
+32 words. Rejections are audited as `excessive_repetition`, without text.
+The profile is pinned by the recipe; use a fresh work directory when
+enabling it. Omitting it preserves the existing curation decisions.
+The heuristic does not verify factual claims, and it can reject deliberately
+repetitive documents. Validate against real, independently labeled samples.
+
+Before handing off a release for a training comparison, run:
+
+```sh
+ada-curate verify --output RELEASE --recipe RECIPE --require-evaluation-splits
+```
+
+The extra check requires at least one document and an active prediction
+target in each of train, validation, and test. Ordinary integrity verification
+remains available for small or intentionally split-limited releases.
+A nonempty split is necessary for evaluation, not proof of adequate size,
+independence, or quality.
