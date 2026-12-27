@@ -114,12 +114,15 @@ def _pin(value: object, root: Path, name: str) -> dict:
 
 
 def load_recipe(path: Path) -> dict:
+    from .release_quality import MULTILINGUAL_HEURISTIC_V1
     recipe = _read(path)
     required = {"schema_version", "inputs", "policy", "tokenizer", "sequence_length",
                 "shard_rows", "token_budgets", "curation", "release_use"}
-    if (not required <= recipe.keys() or recipe.keys() - required - set(AUXILIARY_PINS)
+    if (not required <= recipe.keys() or recipe.keys() - required - set(AUXILIARY_PINS) - {"quality_profile"}
             or type(recipe["schema_version"]) is not int or recipe["schema_version"] != 1):
         raise ValueError("unsupported or incomplete release recipe")
+    if "quality_profile" in recipe and recipe["quality_profile"] != MULTILINGUAL_HEURISTIC_V1:
+        raise ValueError("unsupported release quality_profile")
     if not isinstance(recipe["inputs"], list) or not recipe["inputs"]:
         raise ValueError("release requires at least one input shard")
     inputs = [_pin(x, path.resolve().parent, "input") for x in recipe["inputs"]]
@@ -318,7 +321,8 @@ def _verify_content_free(directory: Path, manifest: dict, reasons: dict | None) 
 
 
 def verify_release(directory: Path, expected_manifest_sha256: str | None = None, *,
-                   recipe_path: Path | None = None) -> dict:
+                   recipe_path: Path | None = None,
+                   require_evaluation_splits: bool = False) -> dict:
     from .release_pack import verify_pack
 
     path = directory / "manifest.json"
@@ -388,6 +392,9 @@ def verify_release(directory: Path, expected_manifest_sha256: str | None = None,
     _verify_content_free(directory, manifest, reasons)
     if file_digest(path) != checksum:
         raise ValueError("release manifest changed during verification")
+    if require_evaluation_splits:
+        from .release_readiness import require_evaluation_splits as check_readiness
+        check_readiness(manifest["splits"])
     result = {"valid": True, "docs": manifest["totals"]["accepted"], "manifest_sha256": checksum,
               "curator_version": manifest["curator_version"]}
     if input_paths is not None:
